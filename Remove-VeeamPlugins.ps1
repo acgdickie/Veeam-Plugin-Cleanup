@@ -109,6 +109,7 @@ $Script:Catalogue = @(
 )
 $Script:OtherGroupName = 'Other Veeam plug-ins (not in the list above)'
 
+$Script:LogWriter       = $null
 $Script:StoppedServices = @()
 $Script:ServicesHandled = $false
 $Script:RebootNeeded    = $false
@@ -124,7 +125,13 @@ function Write-Log {
         [switch]$Quiet
     )
     $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-    if ($Script:LogFile) { Add-Content -Path $Script:LogFile -Value $line }
+    if ($Script:LogWriter) {
+        try { $Script:LogWriter.WriteLine($line) }
+        catch {
+            $Script:LogWriter = $null
+            Write-Host "Could not write to the log file, continuing without it: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
     if (-not $Quiet) {
         $colour = switch ($Level) { 'WARN' { 'Yellow' } 'ERROR' { 'Red' } 'OK' { 'Green' } default { 'Gray' } }
         Write-Host $Message -ForegroundColor $colour
@@ -498,7 +505,7 @@ function Show-Summary {
     if ($Script:RebootNeeded) {
         Write-Log 'A reboot is required to finish removing one or more plug-ins.' -Level WARN
     }
-    Write-Host "Log file: $Script:LogFile" -ForegroundColor Cyan
+    if ($Script:LogFile) { Write-Host "Log file: $Script:LogFile" -ForegroundColor Cyan }
 }
 
 # ---------------------------------------------------------------------------
@@ -507,6 +514,32 @@ function Show-Summary {
 function Test-IsAdministrator {
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Open-LogFile {
+    <# Keeps one handle open for the whole run (other programs may still read it),
+       so antivirus or indexing briefly opening the file cannot block each write.
+       Retries a few times, then carries on without a log rather than stopping. #>
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            $stream = [System.IO.File]::Open($Script:LogFile, [System.IO.FileMode]::Append,
+                [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+            $Script:LogWriter = New-Object System.IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding($false)))
+            $Script:LogWriter.AutoFlush = $true
+            return
+        } catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    Write-Host "Could not open the log file $Script:LogFile; continuing without a log." -ForegroundColor Yellow
+    $Script:LogFile = $null
+}
+
+function Close-LogFile {
+    if ($Script:LogWriter) {
+        try { $Script:LogWriter.Dispose() } catch { }
+        $Script:LogWriter = $null
+    }
 }
 
 function Start-VeeamPluginRemoval {
@@ -518,6 +551,7 @@ function Start-VeeamPluginRemoval {
     $Script:LogDir = if ($LogDirectory) { $LogDirectory } else { Join-Path $PSScriptRoot 'Logs' }
     New-Item -ItemType Directory -Path $Script:LogDir -Force | Out-Null
     $Script:LogFile = Join-Path $Script:LogDir ("Remove-VeeamPlugins_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    Open-LogFile
 
     Write-Header 'Veeam plug-in removal'
     if ($DryRun) { Write-Log 'DRY RUN: nothing will be uninstalled and no services will be stopped.' -Level WARN }
@@ -553,6 +587,7 @@ function Start-VeeamPluginRemoval {
     } finally {
         Restore-Services
         Show-Summary
+        Close-LogFile
     }
 }
 
