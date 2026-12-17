@@ -59,3 +59,7 @@ powershell.exe -ExecutionPolicy Bypass -File .\Remove-VeeamPlugins.ps1
 - Removing a plug-in doesn't delete its backups. Jobs that use that plug-in stop working, though, so disable or delete those jobs and remove any related workers or appliances in the console first.
 - Plug-in display names vary slightly between versions. If a plug-in shows up under "Other Veeam plug-ins", it can still be removed from there. You can also add its name to the `$Script:Catalogue` patterns at the top of the script.
 - Enterprise application plug-ins usually live on the database servers, not the backup server. On Linux they're packages (`rpm -qa | grep -i veeam` or `dpkg -l | grep -i veeam`), and this script doesn't cover them.
+
+## License
+
+Released under the [MIT License](LICENSE). Provided as is, without warranty: test with `-DryRun` before using it on a production server.
