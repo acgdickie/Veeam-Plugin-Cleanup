@@ -51,7 +51,7 @@ powershell.exe -ExecutionPolicy Bypass -File .\Remove-VeeamPlugins.ps1
 ## How plug-ins are removed
 
 - **MSI installs** (the usual case) are removed silently with `msiexec /x {ProductCode} /qn /norestart`. Each one writes a verbose msiexec log to the log folder.
-- **Non-MSI installs** (for example the Veeam 13 hypervisor plug-ins) use the registered silent uninstall command if there is one. Otherwise the script adds the silent switches for the uninstaller type: `/uninstall /quiet /norestart` for setup bundles in the Package Cache, or `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` for Inno Setup. If it doesn't recognise the uninstaller, it opens it without asking first, and you follow its prompts.
+- **Non-MSI installs** (for example the Veeam 13 hypervisor plug-ins) use the registered silent uninstall command if there is one. Otherwise the script adds the silent switches for the uninstaller type: `/silent /accepteula /acceptlicensingpolicy /acceptthirdpartylicenses /acceptrequiredsoftware` for Veeam's own `Veeam.Uninstaller.exe` (the switches Veeam documents for its plug-in setup programs), `/uninstall /quiet /norestart` for setup bundles in the Package Cache, or `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` for Inno Setup. `Veeam.Uninstaller.exe` hands the work to a helper process and exits with that process's ID, so the script waits for the helper to finish. If it doesn't recognise the uninstaller, it opens it without asking first, and you follow its prompts.
 - After each uninstall, the script checks that the plug-in has gone from Programs and Features. If it's still listed, it's reported as Failed.
 - Exit code 3010 (reboot required) is treated as success, and the summary tells you a reboot is needed.
 

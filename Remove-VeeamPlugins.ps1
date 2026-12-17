@@ -357,6 +357,12 @@ function Get-SilentUninstallCommand {
         $arguments = ("$arguments /quiet /norestart /log `"$log`"").Trim()
         return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $true }
     }
+    if ($exe -match '(^|\\)Veeam\.Uninstaller\.exe$') {
+        # Veeam 13 shared uninstaller: use the silent switches Veeam documents
+        # for its plug-in setup programs.
+        $arguments = ("$arguments /silent /accepteula /acceptlicensingpolicy /acceptthirdpartylicenses /acceptrequiredsoftware").Trim()
+        return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $true }
+    }
     # Unknown uninstaller type: run it as registered (it may show its own prompts).
     return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $false }
 }
@@ -368,6 +374,30 @@ function Test-StillInstalled {
         try { if (Test-Path -LiteralPath (Join-Path $root $Entry.KeyName)) { return $true } } catch { }
     }
     return $false
+}
+
+function Wait-ForHandoffProcess {
+    <# Veeam.Uninstaller.exe starts a helper process that does the work and exits
+       with that helper's process ID. If the exit code is a running process, wait
+       for it to finish (up to 30 minutes). #>
+    param([int]$ProcessId, [datetime]$StartedAfter)
+    if ($ProcessId -le 4) { return }
+    $helper = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $helper) { return }
+    # Only wait for a process that started after the uninstaller was launched,
+    # so an ordinary error code that happens to match a process ID is ignored.
+    $started = $null
+    try { $started = $helper.StartTime } catch { }
+    if ($started) {
+        if ($started -lt $StartedAfter.AddSeconds(-1)) { return }
+    } elseif ($helper.ProcessName -notmatch 'Veeam|unins|setup|msiexec') {
+        return
+    }
+    Write-Log "Waiting for the uninstaller's helper process ($($helper.ProcessName), ID $ProcessId) to finish..."
+    $deadline = (Get-Date).AddMinutes(30)
+    while ((Get-Date) -lt $deadline -and (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+        Start-Sleep -Seconds 2
+    }
 }
 
 function Wait-ForRemoval {
@@ -434,12 +464,18 @@ function Uninstall-Plugin {
                 Write-Log "Running: $($plan.FilePath) $($plan.Arguments)" -Quiet
                 $startArgs = @{ FilePath = $plan.FilePath; Wait = $true; PassThru = $true }
                 if ($plan.Arguments) { $startArgs.ArgumentList = $plan.Arguments }
+                $launched = Get-Date
                 $proc = Start-Process @startArgs
-                if ($proc.ExitCode -in 0, 1641, 3010) {
+                $code = $proc.ExitCode
+                if ($code -notin 0, 1641, 3010) { Wait-ForHandoffProcess -ProcessId $code -StartedAfter $launched }
+
+                # Programs and Features is the source of truth: some uninstallers
+                # return odd exit codes (such as the ID of a helper process).
+                if (Wait-ForRemoval -Entry $entry) {
                     $status = 'Removed'
-                    if ($proc.ExitCode -ne 0) { $detail = 'reboot required'; $Script:RebootNeeded = $true }
+                    if ($code -in 1641, 3010) { $detail = 'reboot required'; $Script:RebootNeeded = $true }
                 } else {
-                    $detail = "uninstaller exit code $($proc.ExitCode)"
+                    $detail = "still listed in Programs and Features (uninstaller exit code $code)"
                 }
             }
         }
