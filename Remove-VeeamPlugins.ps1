@@ -316,9 +316,18 @@ function Get-MsiProductCode {
 function Split-CommandLine {
     param([string]$CommandLine)
     $CommandLine = $CommandLine.Trim()
-    if ($CommandLine -match '^"([^"]+)"\s*(.*)$') { return @($Matches[1], $Matches[2]) }
-    if ($CommandLine -match '^(\S+\.exe)\s*(.*)$') { return @($Matches[1], $Matches[2]) }
+    if ($CommandLine -match '^"([^"]+)"\s*(.*)$') { return @($Matches[1], (Repair-Arguments $Matches[2])) }
+    if ($CommandLine -match '^(\S+\.exe)\s*(.*)$') { return @($Matches[1], (Repair-Arguments $Matches[2])) }
     return @($CommandLine, '')
+}
+
+function Repair-Arguments {
+    <# A quoted path that ends in a backslash, such as "C:\Folder\", is read by
+       Windows as an escaped quote, so the program gets C:\Folder" instead.
+       Doubling that last backslash passes the path through as intended. #>
+    param([string]$Arguments)
+    if (-not $Arguments) { return '' }
+    [regex]::Replace($Arguments, '(?<!\\)\\"(?=\s|$)', '\\"')
 }
 
 function Get-SilentUninstallCommand {
@@ -358,6 +367,22 @@ function Test-StillInstalled {
                       'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
         try { if (Test-Path -LiteralPath (Join-Path $root $Entry.KeyName)) { return $true } } catch { }
     }
+    return $false
+}
+
+function Wait-ForRemoval {
+    <# Some uninstallers hand the work to a background process and exit early,
+       so give the plug-in time to disappear from Programs and Features. #>
+    param($Entry, [int]$TimeoutSeconds = 300)
+    if (-not (Test-StillInstalled -Entry $Entry)) { return $true }
+    Write-Host "Waiting for the uninstall to finish (up to $([int]($TimeoutSeconds / 60)) minutes)" -NoNewline
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 5
+        Write-Host '.' -NoNewline
+        if (-not (Test-StillInstalled -Entry $Entry)) { Write-Host ' done.'; return $true }
+    }
+    Write-Host ' still installed.'
     return $false
 }
 
@@ -404,7 +429,7 @@ function Uninstall-Plugin {
                 if ($plan.Silent) {
                     Write-Log "Removing $label ..."
                 } else {
-                    Write-Log "$label has no silent uninstall. Its own uninstaller is opening; follow its prompts." -Level WARN
+                    Write-Log "Removing $label with its own uninstaller. If a window opens, follow its prompts." -Level WARN
                 }
                 Write-Log "Running: $($plan.FilePath) $($plan.Arguments)" -Quiet
                 $startArgs = @{ FilePath = $plan.FilePath; Wait = $true; PassThru = $true }
@@ -423,7 +448,7 @@ function Uninstall-Plugin {
         $detail = $_.Exception.Message
     }
 
-    if ($status -eq 'Removed' -and -not $DryRun -and (Test-StillInstalled -Entry $entry)) {
+    if ($status -eq 'Removed' -and -not $DryRun -and -not (Wait-ForRemoval -Entry $entry)) {
         $status = 'Failed'
         $detail = 'uninstaller finished but the plug-in is still listed in Programs and Features'
     }
