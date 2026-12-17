@@ -1,0 +1,562 @@
+<#
+.SYNOPSIS
+    Interactive, menu-driven removal of Veeam Backup & Replication plug-ins.
+
+.DESCRIPTION
+    Finds the Veeam plug-ins installed on this server (from the Windows uninstall
+    registry keys), groups them, and walks you through removing them:
+
+      1. Pick a group (Hypervisor / platform, Public cloud, ...).
+      2. The plug-ins installed in that group are listed. Remove them all? (Y/N)
+           Y -> all are removed.
+           N -> pick the ones to remove from a numbered list. After each removal
+                you are asked whether there are others in the group to remove.
+      3. You are then asked whether you want to remove plug-ins from another group,
+         and the group menu is shown again with what is left.
+
+    Nothing is removed without a Y/N confirmation. Use -DryRun to see what would
+    happen without uninstalling anything.
+
+    Every action is written to a log file (default: the script folder), and each
+    MSI uninstall writes its own verbose msiexec log next to it.
+
+.PARAMETER DryRun
+    Show what would be uninstalled, but do not uninstall anything or stop services.
+
+.PARAMETER LogDirectory
+    Folder for the script log and msiexec logs. Defaults to a "Logs" folder next to
+    the script.
+
+.EXAMPLE
+    .\Remove-VeeamPlugins.ps1 -DryRun
+
+.EXAMPLE
+    .\Remove-VeeamPlugins.ps1
+
+.NOTES
+    Run in an elevated (Run as Administrator) PowerShell session on the Veeam
+    Backup & Replication server. Close the Veeam console before running.
+#>
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [string]$LogDirectory
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------------------
+# Plug-in catalogue
+#
+# Each plug-in is matched against the DisplayName in Programs and Features.
+# Only entries whose name contains "Veeam" and "Plug-in"/"Plugin" are considered,
+# so the main Veeam Backup & Replication product and its other components are
+# never touched. Installed Veeam plug-ins that match none of the patterns below
+# show up in the "Other Veeam plug-ins" group so nothing is hidden.
+# ---------------------------------------------------------------------------
+$Script:Catalogue = @(
+    [pscustomobject]@{
+        Group   = 'Hypervisor / platform plug-ins'
+        Plugins = @(
+            @{ Name = 'Nutanix AHV Plug-in';                        Pattern = 'Nutanix|\bAHV\b' }
+            @{ Name = 'Proxmox VE Plug-in';                         Pattern = 'Proxmox' }
+            @{ Name = 'Red Hat Virtualization / oVirt KVM / OLVM Plug-in'; Pattern = 'oVirt|Red Hat Virtualization|\bRHV\b|\bOLVM\b|Oracle Linux Virtualization' }
+            @{ Name = 'Scale Computing HyperCore Plug-in';          Pattern = 'Scale Computing|HyperCore' }
+            @{ Name = 'XenServer / XCP-ng Plug-in';                 Pattern = 'XenServer|XCP-?ng' }
+        )
+    }
+    [pscustomobject]@{
+        Group   = 'Public cloud plug-ins'
+        Plugins = @(
+            @{ Name = 'AWS Plug-in';                                Pattern = '\bAWS\b|Amazon' }
+            @{ Name = 'Microsoft Azure Plug-in';                    Pattern = 'Azure' }
+            @{ Name = 'Google Cloud Plug-in';                       Pattern = 'Google|\bGCP\b' }
+        )
+    }
+    [pscustomobject]@{
+        Group   = 'Storage plug-ins'
+        Plugins = @(
+            @{ Name = 'Dell PowerMax Plug-in';                      Pattern = 'PowerMax' }
+            @{ Name = 'Dell PowerStore Plug-in';                    Pattern = 'PowerStore' }
+            @{ Name = 'Dell PowerScale / Isilon Plug-in';           Pattern = 'PowerScale|Isilon' }
+            @{ Name = 'Pure Storage FlashArray Plug-in';            Pattern = 'Pure Storage|FlashArray' }
+            @{ Name = 'Hitachi VSP Plug-in';                        Pattern = 'Hitachi|\bVSP\b' }
+            @{ Name = 'Huawei OceanStor Plug-in';                   Pattern = 'Huawei|OceanStor' }
+            @{ Name = 'IBM Spectrum Virtualize / FlashSystem Plug-in'; Pattern = 'Spectrum Virtualize|FlashSystem|Storwize' }
+            @{ Name = 'INFINIDAT InfiniBox Plug-in';                Pattern = 'INFINIDAT|InfiniBox' }
+            @{ Name = 'Fujitsu ETERNUS Plug-in';                    Pattern = 'Fujitsu|ETERNUS' }
+            @{ Name = 'DataCore SANsymphony Plug-in';               Pattern = 'DataCore|SANsymphony' }
+            @{ Name = 'Lenovo ThinkSystem DE Plug-in';              Pattern = 'Lenovo|ThinkSystem' }
+            @{ Name = 'Western Digital IntelliFlash Plug-in';       Pattern = 'Western Digital|IntelliFlash|Tegile' }
+        )
+    }
+    [pscustomobject]@{
+        Group   = 'Enterprise application plug-ins'
+        Plugins = @(
+            @{ Name = 'Oracle RMAN Plug-in';                        Pattern = 'RMAN' }
+            @{ Name = 'SAP HANA Plug-in';                           Pattern = 'HANA' }
+            @{ Name = 'SAP on Oracle Plug-in';                      Pattern = 'SAP on Oracle|BR\*?Tools' }
+            @{ Name = 'IBM Db2 Plug-in';                            Pattern = '\bDb2\b' }
+        )
+    }
+    [pscustomobject]@{
+        Group   = 'Other plug-ins'
+        Plugins = @(
+            @{ Name = 'Veeam Plug-in for vSphere Client';           Pattern = 'vSphere' }
+        )
+    }
+)
+$Script:OtherGroupName = 'Other Veeam plug-ins (not in the list above)'
+
+$Script:StoppedServices = @()
+$Script:ServicesHandled = $false
+$Script:RebootNeeded    = $false
+$Script:Results         = New-Object System.Collections.Generic.List[object]
+
+# ---------------------------------------------------------------------------
+# Logging and prompts
+# ---------------------------------------------------------------------------
+function Write-Log {
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'OK')][string]$Level = 'INFO',
+        [switch]$Quiet
+    )
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    if ($Script:LogFile) { Add-Content -Path $Script:LogFile -Value $line }
+    if (-not $Quiet) {
+        $colour = switch ($Level) { 'WARN' { 'Yellow' } 'ERROR' { 'Red' } 'OK' { 'Green' } default { 'Gray' } }
+        Write-Host $Message -ForegroundColor $colour
+    }
+}
+
+function Read-YesNo {
+    param([Parameter(Mandatory)][string]$Question)
+    while ($true) {
+        $answer = (Read-Host "$Question (Y/N)").Trim()
+        switch -Regex ($answer) {
+            '^(y|yes)$' { return $true }
+            '^(n|no)$'  { return $false }
+            default     { Write-Host 'Please answer Y or N.' -ForegroundColor Yellow }
+        }
+    }
+}
+
+function Write-Header {
+    param([string]$Title)
+    Write-Host ''
+    Write-Host ('=' * 70) -ForegroundColor Cyan
+    Write-Host " $Title" -ForegroundColor Cyan
+    Write-Host ('=' * 70) -ForegroundColor Cyan
+}
+
+# ---------------------------------------------------------------------------
+# Inventory
+# ---------------------------------------------------------------------------
+function Get-InstalledVeeamPluginEntries {
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    $entries = foreach ($path in $paths) {
+        Get-ItemProperty -Path $path -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -and
+                $_.DisplayName -match 'Veeam' -and
+                $_.DisplayName -match 'Plug-?in' -and
+                -not ($_.PSObject.Properties['SystemComponent'] -and $_.SystemComponent -eq 1)
+            } |
+            ForEach-Object {
+                [pscustomobject]@{
+                    DisplayName          = $_.DisplayName
+                    DisplayVersion       = if ($_.PSObject.Properties['DisplayVersion']) { $_.DisplayVersion } else { '' }
+                    KeyName              = $_.PSChildName
+                    UninstallString      = if ($_.PSObject.Properties['UninstallString']) { $_.UninstallString } else { '' }
+                    QuietUninstallString = if ($_.PSObject.Properties['QuietUninstallString']) { $_.QuietUninstallString } else { '' }
+                }
+            }
+    }
+    # The same product can appear under both registry views.
+    $entries | Sort-Object DisplayName, KeyName -Unique
+}
+
+function Get-PluginInventory {
+    <# Returns an ordered dictionary: group name -> list of installed plug-in objects. #>
+    $installed = @(Get-InstalledVeeamPluginEntries)
+    $inventory = [ordered]@{}
+    foreach ($g in $Script:Catalogue) { $inventory[$g.Group] = New-Object System.Collections.Generic.List[object] }
+    $inventory[$Script:OtherGroupName] = New-Object System.Collections.Generic.List[object]
+
+    foreach ($entry in $installed) {
+        $matched = $false
+        foreach ($g in $Script:Catalogue) {
+            foreach ($p in $g.Plugins) {
+                if ($entry.DisplayName -match $p.Pattern) {
+                    $inventory[$g.Group].Add([pscustomobject]@{
+                        Group = $g.Group; Plugin = $p.Name; Entry = $entry
+                    })
+                    $matched = $true
+                    break
+                }
+            }
+            if ($matched) { break }
+        }
+        if (-not $matched) {
+            $inventory[$Script:OtherGroupName].Add([pscustomobject]@{
+                Group = $Script:OtherGroupName; Plugin = $entry.DisplayName; Entry = $entry
+            })
+        }
+    }
+    $inventory
+}
+
+function Format-PluginLine {
+    param($Item)
+    $version = if ($Item.Entry.DisplayVersion) { " (v$($Item.Entry.DisplayVersion))" } else { '' }
+    "$($Item.Entry.DisplayName)$version"
+}
+
+# ---------------------------------------------------------------------------
+# Veeam services
+# ---------------------------------------------------------------------------
+function Invoke-ServicePreparation {
+    <# Asked once, before the first uninstall. #>
+    if ($Script:ServicesHandled) { return }
+    $Script:ServicesHandled = $true
+
+    $consoles = @(Get-Process -Name 'Veeam.Backup.Shell' -ErrorAction SilentlyContinue)
+    if ($consoles.Count -gt 0) {
+        Write-Log 'The Veeam Backup & Replication console is open. Close it before continuing.' -Level WARN
+        while (@(Get-Process -Name 'Veeam.Backup.Shell' -ErrorAction SilentlyContinue).Count -gt 0) {
+            if (-not (Read-YesNo 'Have you closed the console and want to check again?')) {
+                Write-Log 'Continuing with the console open (not recommended).' -Level WARN
+                break
+            }
+        }
+    }
+
+    $running = @(Get-Service -Name 'Veeam*' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running')
+    if ($running.Count -eq 0) { return }
+
+    Write-Host ''
+    Write-Host 'Running Veeam services:' -ForegroundColor Cyan
+    $running | ForEach-Object { Write-Host "   $($_.DisplayName)" }
+    Write-Host 'Make sure no backup or restore jobs are running before you stop them.' -ForegroundColor Yellow
+    if (-not (Read-YesNo 'Stop these Veeam services before removing plug-ins? (recommended)')) {
+        Write-Log 'User chose not to stop Veeam services.' -Level WARN
+        return
+    }
+
+    if ($DryRun) {
+        Write-Log '[DRY RUN] Would stop the Veeam services listed above.' -Level WARN
+        return
+    }
+
+    foreach ($svc in $running) {
+        try {
+            Stop-Service -Name $svc.Name -Force -ErrorAction Stop
+            $Script:StoppedServices += $svc.Name
+            Write-Log "Stopped service $($svc.DisplayName)" -Quiet
+        } catch {
+            Write-Log "Could not stop $($svc.DisplayName): $($_.Exception.Message)" -Level WARN
+        }
+    }
+    Write-Log "Stopped $($Script:StoppedServices.Count) Veeam service(s)." -Level OK
+}
+
+function Restore-Services {
+    if ($Script:StoppedServices.Count -eq 0) { return }
+    Write-Host ''
+    if (-not (Read-YesNo 'Start the Veeam services that were stopped again?')) {
+        Write-Log 'Veeam services were left stopped at the user''s request.' -Level WARN
+        return
+    }
+    # Some services depend on others, so retry a few passes.
+    $pending = @($Script:StoppedServices)
+    for ($pass = 1; $pass -le 3 -and $pending.Count -gt 0; $pass++) {
+        $still = @()
+        foreach ($name in $pending) {
+            $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+            if (-not $svc) { continue }   # removed together with a plug-in
+            if ($svc.Status -eq 'Running') { continue }
+            try { Start-Service -Name $name -ErrorAction Stop; Write-Log "Started service $($svc.DisplayName)" -Quiet }
+            catch { $still += $name }
+        }
+        $pending = $still
+        if ($pending.Count -gt 0) { Start-Sleep -Seconds 5 }
+    }
+    if ($pending.Count -gt 0) {
+        Write-Log "These services did not start: $($pending -join ', '). Start them manually." -Level WARN
+    } else {
+        Write-Log 'Veeam services started again.' -Level OK
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Uninstall
+# ---------------------------------------------------------------------------
+function Get-MsiProductCode {
+    param($Entry)
+    $guid = '\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}'
+    if ($Entry.KeyName -match "^$guid$") { return $Entry.KeyName }
+    if ($Entry.UninstallString -match 'msiexec' -and $Entry.UninstallString -match "($guid)") { return $Matches[1] }
+    return $null
+}
+
+function Split-CommandLine {
+    param([string]$CommandLine)
+    $CommandLine = $CommandLine.Trim()
+    if ($CommandLine -match '^"([^"]+)"\s*(.*)$') { return @($Matches[1], $Matches[2]) }
+    if ($CommandLine -match '^(\S+\.exe)\s*(.*)$') { return @($Matches[1], $Matches[2]) }
+    return @($CommandLine, '')
+}
+
+function Uninstall-Plugin {
+    param([Parameter(Mandatory)]$Item)
+
+    $entry = $Item.Entry
+    $label = Format-PluginLine $Item
+    Invoke-ServicePreparation
+
+    $productCode = Get-MsiProductCode $entry
+    $status = 'Failed'
+    $detail = ''
+
+    try {
+        if ($productCode) {
+            $safeName = ($entry.DisplayName -replace '[^A-Za-z0-9]+', '_').Trim('_')
+            $msiLog = Join-Path $Script:LogDir ("msiexec_{0}_{1}.log" -f $safeName, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+            $msiArgs = "/x $productCode /qn /norestart /l*v `"$msiLog`""
+
+            if ($DryRun) {
+                Write-Log "[DRY RUN] Would run: msiexec.exe $msiArgs" -Level WARN
+                $status = 'DryRun'
+            } else {
+                Write-Log "Removing $label ..."
+                $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
+                switch ($proc.ExitCode) {
+                    0       { $status = 'Removed' }
+                    1605    { $status = 'Removed'; $detail = 'was already uninstalled' }
+                    1641    { $status = 'Removed'; $detail = 'reboot started by installer'; $Script:RebootNeeded = $true }
+                    3010    { $status = 'Removed'; $detail = 'reboot required'; $Script:RebootNeeded = $true }
+                    default { $detail = "msiexec exit code $($proc.ExitCode), see $msiLog" }
+                }
+            }
+        } else {
+            # Not an MSI: fall back to the vendor's uninstaller.
+            $cmd = if ($entry.QuietUninstallString) { $entry.QuietUninstallString } else { $entry.UninstallString }
+            if (-not $cmd) {
+                $detail = 'no uninstall command registered; remove it from Programs and Features'
+            } elseif ($DryRun) {
+                Write-Log "[DRY RUN] Would run: $cmd" -Level WARN
+                $status = 'DryRun'
+            } else {
+                $interactive = -not $entry.QuietUninstallString
+                if ($interactive) {
+                    Write-Log "$label has no silent uninstall. Its own uninstaller will open; follow its prompts." -Level WARN
+                }
+                if (-not $interactive -or (Read-YesNo 'Launch the uninstaller now?')) {
+                    $parts = Split-CommandLine $cmd
+                    $startArgs = @{ FilePath = $parts[0]; Wait = $true; PassThru = $true }
+                    if ($parts[1]) { $startArgs.ArgumentList = $parts[1] }
+                    $proc = Start-Process @startArgs
+                    if ($proc.ExitCode -in 0, 3010) {
+                        $status = 'Removed'
+                        if ($proc.ExitCode -eq 3010) { $detail = 'reboot required'; $Script:RebootNeeded = $true }
+                    } else {
+                        $detail = "uninstaller exit code $($proc.ExitCode)"
+                    }
+                } else {
+                    $status = 'Skipped'
+                }
+            }
+        }
+    } catch {
+        $detail = $_.Exception.Message
+    }
+
+    $msg = "$label : $status" + $(if ($detail) { " ($detail)" } else { '' })
+    $level = switch ($status) { 'Removed' { 'OK' } 'DryRun' { 'WARN' } 'Skipped' { 'WARN' } default { 'ERROR' } }
+    Write-Log $msg -Level $level
+    $Script:Results.Add([pscustomobject]@{ Group = $Item.Group; Plugin = $entry.DisplayName; Version = $entry.DisplayVersion; Status = $status; Detail = $detail })
+
+    return ($status -in 'Removed', 'DryRun')
+}
+
+# ---------------------------------------------------------------------------
+# Menus
+# ---------------------------------------------------------------------------
+function Show-GroupMenu {
+    <# Returns the chosen group name, or $null to quit. #>
+    param([Parameter(Mandatory)]$Inventory)
+
+    $groups = @($Inventory.Keys | Where-Object { $Inventory[$_].Count -gt 0 })
+    if ($groups.Count -eq 0) { return $null }
+
+    Write-Header 'Veeam plug-in groups installed on this server'
+    for ($i = 0; $i -lt $groups.Count; $i++) {
+        $n = $Inventory[$groups[$i]].Count
+        Write-Host ('  {0}. {1}  ({2} installed)' -f ($i + 1), $groups[$i], $n)
+    }
+    $empty = @($Inventory.Keys | Where-Object { $Inventory[$_].Count -eq 0 -and $_ -ne $Script:OtherGroupName })
+    if ($empty.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  Nothing installed (or nothing left) in: ' -NoNewline -ForegroundColor DarkGray
+        Write-Host ($empty -join ', ') -ForegroundColor DarkGray
+    }
+    Write-Host '  Q. Quit'
+
+    while ($true) {
+        $choice = (Read-Host 'Select a group').Trim()
+        if ($choice -match '^(q|quit)$') { return $null }
+        $num = 0
+        if ([int]::TryParse($choice, [ref]$num) -and $num -ge 1 -and $num -le $groups.Count) {
+            return $groups[$num - 1]
+        }
+        Write-Host "Enter a number from 1 to $($groups.Count), or Q." -ForegroundColor Yellow
+    }
+}
+
+function Show-PluginPicker {
+    <# Returns the plug-ins chosen from the list, or an empty array to go back. #>
+    param([Parameter(Mandatory)][string]$GroupName, [Parameter(Mandatory)]$Items)
+
+    Write-Header "Choose plug-ins to remove: $GroupName"
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        Write-Host ('  {0}. {1}' -f ($i + 1), (Format-PluginLine $Items[$i]))
+    }
+    Write-Host '  B. Back'
+
+    while ($true) {
+        $choice = (Read-Host 'Enter the number(s) to remove, separated by commas (e.g. 1,3)').Trim()
+        if ($choice -match '^(b|back)$') { return @() }
+        $picked = @()
+        $ok = $true
+        foreach ($token in ($choice -split '[,\s]+' | Where-Object { $_ })) {
+            $num = 0
+            if ([int]::TryParse($token, [ref]$num) -and $num -ge 1 -and $num -le $Items.Count) {
+                if ($picked -notcontains $Items[$num - 1]) { $picked += $Items[$num - 1] }
+            } else { $ok = $false }
+        }
+        if ($ok -and $picked.Count -gt 0) { return $picked }
+        Write-Host "Enter numbers from 1 to $($Items.Count), or B." -ForegroundColor Yellow
+    }
+}
+
+function Invoke-GroupRemoval {
+    <# Handles one group. Returns when the user is done with it. #>
+    param([Parameter(Mandatory)][string]$GroupName, [Parameter(Mandatory)]$Inventory)
+
+    $items = $Inventory[$GroupName]
+    Write-Header $GroupName
+    Write-Host 'Installed plug-ins in this group:'
+    $items | ForEach-Object { Write-Host "   - $(Format-PluginLine $_)" }
+    Write-Host ''
+
+    if (Read-YesNo "Remove ALL $($items.Count) plug-in(s) in '$GroupName'?") {
+        foreach ($item in $items.ToArray()) {
+            if (Uninstall-Plugin $item) { [void]$items.Remove($item) }
+        }
+        if ($items.Count -gt 0) {
+            Write-Log "$($items.Count) plug-in(s) in '$GroupName' were not removed. See the summary at the end." -Level WARN
+        }
+        return
+    }
+
+    # Pick individual plug-ins.
+    while ($items.Count -gt 0) {
+        $picked = @(Show-PluginPicker -GroupName $GroupName -Items $items.ToArray())
+        if ($picked.Count -eq 0) { return }
+
+        Write-Host ''
+        Write-Host 'You selected:'
+        $picked | ForEach-Object { Write-Host "   - $(Format-PluginLine $_)" }
+        if (Read-YesNo 'Remove the selected plug-in(s)?') {
+            foreach ($item in $picked) {
+                if (Uninstall-Plugin $item) { [void]$items.Remove($item) }
+            }
+        }
+
+        if ($items.Count -eq 0) {
+            Write-Log "No plug-ins left in '$GroupName'." -Level OK
+            return
+        }
+        Write-Host ''
+        if (-not (Read-YesNo "Are there other plug-ins in '$GroupName' to remove?")) { return }
+    }
+}
+
+function Show-Summary {
+    Write-Header 'Summary'
+    if ($Script:Results.Count -eq 0) {
+        Write-Host 'Nothing was removed.'
+    } else {
+        $Script:Results | Select-Object Group, Plugin, Version, Status, Detail | Format-Table -AutoSize | Out-String -Width 250 | Write-Host
+        $Script:Results | ForEach-Object { Write-Log ("SUMMARY | {0} | {1} | {2} | {3} | {4}" -f $_.Group, $_.Plugin, $_.Version, $_.Status, $_.Detail) -Quiet }
+    }
+    if ($Script:RebootNeeded) {
+        Write-Log 'A reboot is required to finish removing one or more plug-ins.' -Level WARN
+    }
+    Write-Host "Log file: $Script:LogFile" -ForegroundColor Cyan
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+function Test-IsAdministrator {
+    $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Start-VeeamPluginRemoval {
+    if (-not $DryRun -and -not (Test-IsAdministrator)) {
+        Write-Host 'Run this script from an elevated PowerShell session (Run as Administrator), or use -DryRun.' -ForegroundColor Red
+        exit 1
+    }
+
+    $Script:LogDir = if ($LogDirectory) { $LogDirectory } else { Join-Path $PSScriptRoot 'Logs' }
+    New-Item -ItemType Directory -Path $Script:LogDir -Force | Out-Null
+    $Script:LogFile = Join-Path $Script:LogDir ("Remove-VeeamPlugins_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+
+    Write-Header 'Veeam plug-in removal'
+    if ($DryRun) { Write-Log 'DRY RUN: nothing will be uninstalled and no services will be stopped.' -Level WARN }
+    Write-Log "Started on $env:COMPUTERNAME by $env:USERDOMAIN\$env:USERNAME" -Quiet
+
+    $inventory = Get-PluginInventory
+    foreach ($g in $inventory.Keys) {
+        foreach ($item in $inventory[$g]) { Write-Log "Found: [$g] $(Format-PluginLine $item) key=$($item.Entry.KeyName)" -Quiet }
+    }
+
+    try {
+        while ($true) {
+            $group = Show-GroupMenu -Inventory $inventory
+            if (-not $group) {
+                if (@($inventory.Keys | Where-Object { $inventory[$_].Count -gt 0 }).Count -eq 0) {
+                    Write-Log 'No Veeam plug-ins are installed on this server (or none are left).' -Level OK
+                }
+                break
+            }
+
+            Invoke-GroupRemoval -GroupName $group -Inventory $inventory
+
+            $remaining = @($inventory.Keys | Where-Object { $inventory[$_].Count -gt 0 })
+            if ($remaining.Count -eq 0) {
+                Write-Log 'All Veeam plug-ins found on this server have been handled.' -Level OK
+                break
+            }
+            Write-Host ''
+            Write-Host 'Plug-ins still installed:' -ForegroundColor Cyan
+            foreach ($g in $remaining) { Write-Host "   $g  ($($inventory[$g].Count))" }
+            if (-not (Read-YesNo 'Do you want to remove any other plug-ins?')) { break }
+        }
+    } finally {
+        Restore-Services
+        Show-Summary
+    }
+}
+
+# Run unless the script is being dot-sourced (used for testing).
+if ($MyInvocation.InvocationName -ne '.') {
+    Start-VeeamPluginRemoval
+}
