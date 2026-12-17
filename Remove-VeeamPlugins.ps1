@@ -306,8 +306,10 @@ function Restore-Services {
 function Get-MsiProductCode {
     param($Entry)
     $guid = '\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}'
-    if ($Entry.KeyName -match "^$guid$") { return $Entry.KeyName }
+    # A GUID key name alone is not enough: setup bundles also use GUID keys
+    # but are not MSI products, so trust the registered uninstall command.
     if ($Entry.UninstallString -match 'msiexec' -and $Entry.UninstallString -match "($guid)") { return $Matches[1] }
+    if (-not $Entry.UninstallString -and $Entry.KeyName -match "^$guid$") { return $Entry.KeyName }
     return $null
 }
 
@@ -317,6 +319,46 @@ function Split-CommandLine {
     if ($CommandLine -match '^"([^"]+)"\s*(.*)$') { return @($Matches[1], $Matches[2]) }
     if ($CommandLine -match '^(\S+\.exe)\s*(.*)$') { return @($Matches[1], $Matches[2]) }
     return @($CommandLine, '')
+}
+
+function Get-SilentUninstallCommand {
+    <# Works out how to run a non-MSI uninstaller without prompts.
+       Returns FilePath, Arguments and whether it is silent, or $null. #>
+    param($Entry)
+
+    if ($Entry.QuietUninstallString) {
+        $parts = Split-CommandLine $Entry.QuietUninstallString
+        return [pscustomobject]@{ FilePath = $parts[0]; Arguments = $parts[1]; Silent = $true }
+    }
+    if (-not $Entry.UninstallString) { return $null }
+
+    $parts = Split-CommandLine $Entry.UninstallString
+    $exe  = $parts[0]
+    $arguments = $parts[1]
+    if ($exe -match '(^|\\)unins\d+\.exe$') {
+        # Inno Setup uninstaller.
+        $arguments = ("$arguments /VERYSILENT /SUPPRESSMSGBOXES /NORESTART").Trim()
+        return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $true }
+    }
+    if ($exe -match '\\Package Cache\\' -or $arguments -match '(^|\s)[/-]uninstall\b') {
+        # WiX Burn bundle (installed from the Package Cache).
+        if ($arguments -notmatch '(^|\s)[/-]uninstall\b') { $arguments = "/uninstall $arguments" }
+        $safeName = ($Entry.DisplayName -replace '[^A-Za-z0-9]+', '_').Trim('_')
+        $log = Join-Path $Script:LogDir ("uninstall_{0}_{1}.log" -f $safeName, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        $arguments = ("$arguments /quiet /norestart /log `"$log`"").Trim()
+        return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $true }
+    }
+    # Unknown uninstaller type: run it as registered (it may show its own prompts).
+    return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $false }
+}
+
+function Test-StillInstalled {
+    param($Entry)
+    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+                      'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+        try { if (Test-Path -LiteralPath (Join-Path $root $Entry.KeyName)) { return $true } } catch { }
+    }
+    return $false
 }
 
 function Uninstall-Plugin {
@@ -351,36 +393,39 @@ function Uninstall-Plugin {
                 }
             }
         } else {
-            # Not an MSI: fall back to the vendor's uninstaller.
-            $cmd = if ($entry.QuietUninstallString) { $entry.QuietUninstallString } else { $entry.UninstallString }
-            if (-not $cmd) {
+            # Not an MSI: use the vendor's uninstaller, made silent where possible.
+            $plan = Get-SilentUninstallCommand -Entry $entry
+            if (-not $plan) {
                 $detail = 'no uninstall command registered; remove it from Programs and Features'
             } elseif ($DryRun) {
-                Write-Log "[DRY RUN] Would run: $cmd" -Level WARN
+                Write-Log "[DRY RUN] Would run: $($plan.FilePath) $($plan.Arguments)" -Level WARN
                 $status = 'DryRun'
             } else {
-                $interactive = -not $entry.QuietUninstallString
-                if ($interactive) {
-                    Write-Log "$label has no silent uninstall. Its own uninstaller will open; follow its prompts." -Level WARN
-                }
-                if (-not $interactive -or (Read-YesNo 'Launch the uninstaller now?')) {
-                    $parts = Split-CommandLine $cmd
-                    $startArgs = @{ FilePath = $parts[0]; Wait = $true; PassThru = $true }
-                    if ($parts[1]) { $startArgs.ArgumentList = $parts[1] }
-                    $proc = Start-Process @startArgs
-                    if ($proc.ExitCode -in 0, 3010) {
-                        $status = 'Removed'
-                        if ($proc.ExitCode -eq 3010) { $detail = 'reboot required'; $Script:RebootNeeded = $true }
-                    } else {
-                        $detail = "uninstaller exit code $($proc.ExitCode)"
-                    }
+                if ($plan.Silent) {
+                    Write-Log "Removing $label ..."
                 } else {
-                    $status = 'Skipped'
+                    Write-Log "$label has no silent uninstall. Its own uninstaller is opening; follow its prompts." -Level WARN
+                }
+                Write-Log "Running: $($plan.FilePath) $($plan.Arguments)" -Quiet
+                $startArgs = @{ FilePath = $plan.FilePath; Wait = $true; PassThru = $true }
+                if ($plan.Arguments) { $startArgs.ArgumentList = $plan.Arguments }
+                $proc = Start-Process @startArgs
+                if ($proc.ExitCode -in 0, 1641, 3010) {
+                    $status = 'Removed'
+                    if ($proc.ExitCode -ne 0) { $detail = 'reboot required'; $Script:RebootNeeded = $true }
+                } else {
+                    $detail = "uninstaller exit code $($proc.ExitCode)"
                 }
             }
         }
     } catch {
+        $status = 'Failed'
         $detail = $_.Exception.Message
+    }
+
+    if ($status -eq 'Removed' -and -not $DryRun -and (Test-StillInstalled -Entry $entry)) {
+        $status = 'Failed'
+        $detail = 'uninstaller finished but the plug-in is still listed in Programs and Features'
     }
 
     $msg = "$label : $status" + $(if ($detail) { " ($detail)" } else { '' })
