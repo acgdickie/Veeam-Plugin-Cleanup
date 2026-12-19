@@ -51,8 +51,8 @@ $ErrorActionPreference = 'Stop'
 #
 # Each plug-in is matched against the DisplayName in Programs and Features.
 # Only entries whose name contains "Veeam" and "Plug-in"/"Plugin" are considered,
-# so the main Veeam Backup & Replication product and its other components are
-# never touched. Installed Veeam plug-ins that match none of the patterns below
+# so the main Veeam Backup & Replication product is never touched.
+# Installed Veeam plug-ins that match none of the patterns below
 # show up in the "Other Veeam plug-ins" group so nothing is hidden.
 # ---------------------------------------------------------------------------
 $Script:Catalogue = @(
@@ -63,7 +63,12 @@ $Script:Catalogue = @(
             @{ Name = 'Proxmox VE Plug-in';                         Pattern = 'Proxmox' }
             @{ Name = 'Red Hat Virtualization / oVirt KVM / OLVM Plug-in'; Pattern = 'oVirt|Red Hat Virtualization|\bRHV\b|\bOLVM\b|Oracle Linux Virtualization' }
             @{ Name = 'Scale Computing HyperCore Plug-in';          Pattern = 'Scale Computing|HyperCore' }
-            @{ Name = 'XenServer / XCP-ng Plug-in';                 Pattern = 'XenServer|XCP-?ng' }
+            @{ Name = 'Xen Plug-in (XenServer / XCP-ng)';           Pattern = '\bXen\b|XenServer|XCP-?ng' }
+            @{ Name = 'Universal Hypervisor API Plug-in (Platform9, VergeOS)'; Pattern = 'Universal Hypervisor|Platform ?9|Verge' }
+            @{ Name = 'HPE Morpheus VM Essentials Plug-in';         Pattern = 'Morpheus|VM Essentials' }
+            @{ Name = 'Sangfor aSV Plug-in';                        Pattern = 'Sangfor' }
+            @{ Name = 'KubeVirt Plug-in (OpenShift Virtualization)'; Pattern = 'KubeVirt|OpenShift' }
+            @{ Name = 'OpenStack / Virtuozzo Plug-in';              Pattern = 'OpenStack|Virtuozzo' }
         )
     }
     [pscustomobject]@{
@@ -104,9 +109,23 @@ $Script:Catalogue = @(
         Group   = 'Other plug-ins'
         Plugins = @(
             @{ Name = 'Veeam Plug-in for vSphere Client';           Pattern = 'vSphere' }
+            @{ Name = 'Kasten Plug-in';                             Pattern = 'Kasten' }
+            @{ Name = 'Microsoft Entra ID Plug-in';                 Pattern = 'Entra ID' }
+        )
+    }
+    # Named like plug-ins, but installed with Veeam Backup & Replication itself.
+    # Kept in their own group so "Remove ALL" in another group never takes them.
+    [pscustomobject]@{
+        Group   = 'Parts of Veeam Backup & Replication (normally keep these)'
+        Plugins = @(
+            @{ Name = 'Veeam Updater plug-ins';                     Pattern = '\bUpdater\b' }
+            @{ Name = 'Veeam Plug-in Worker';                       Pattern = 'Plug-?in Worker' }
+            @{ Name = 'Enterprise application plug-in packages';    Pattern = 'Redistributable' }
+            @{ Name = 'DataAI Command Platform Plug-in';            Pattern = 'DataAI' }
         )
     }
 )
+$Script:KeepGroupName  = 'Parts of Veeam Backup & Replication (normally keep these)'
 $Script:OtherGroupName = 'Other Veeam plug-ins (not in the list above)'
 
 $Script:LogWriter       = $null
@@ -357,14 +376,66 @@ function Get-SilentUninstallCommand {
         $arguments = ("$arguments /quiet /norestart /log `"$log`"").Trim()
         return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $true }
     }
-    if ($exe -match '(^|\\)Veeam\.Uninstaller\.exe$') {
-        # Veeam 13 shared uninstaller: use the silent switches Veeam documents
-        # for its plug-in setup programs.
-        $arguments = ("$arguments /silent /accepteula /acceptlicensingpolicy /acceptthirdpartylicenses /acceptrequiredsoftware").Trim()
-        return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $true }
-    }
-    # Unknown uninstaller type: run it as registered (it may show its own prompts).
+    # Anything else, including Veeam.Uninstaller.exe (a window with no silent
+    # switch, see Get-VeeamPluginPackages): run it as registered, with its prompts.
     return [pscustomobject]@{ FilePath = $exe; Arguments = $arguments; Silent = $false }
+}
+
+function Get-VeeamPluginPackages {
+    <# Veeam 13 plug-ins register Veeam.Uninstaller.exe, which always opens a window.
+       It reads a config.xml that lists the MSI packages of the plug-in by upgrade
+       code, and removes those. This returns the same packages (Name, ProductCode) so
+       msiexec can remove them silently. Returns nothing if they can't be worked out. #>
+    param($Entry)
+    if (-not $Entry.UninstallString) { return }
+    $parts = Split-CommandLine $Entry.UninstallString
+    if ($parts[0] -notmatch '(^|\\)Veeam\.Uninstaller\.exe$') { return }
+    $config = Join-Path $parts[1].Trim('"', ' ', '\') 'config.xml'
+    if (-not (Test-Path -LiteralPath $config)) { return }
+
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.Load($config)
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $type = $installer.GetType()
+    $seen = @()
+    foreach ($node in $xml.SelectNodes('//Product[@UpgradeCode]')) {
+        # Shared packages are also used by other Veeam products.
+        if ($node.GetAttribute('Shared') -eq 'true') { continue }
+        $codes = $type.InvokeMember('RelatedProducts', 'GetProperty', $null, $installer, @($node.GetAttribute('UpgradeCode')))
+        foreach ($code in $codes) {
+            if ($seen -contains $code) { continue }
+            $name = $type.InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($code, 'InstalledProductName'))
+            if ($name -notmatch 'Plug-?in') { continue }
+            $seen += $code
+            [pscustomobject]@{ Name = $name; ProductCode = $code }
+        }
+    }
+}
+
+function Invoke-MsiUninstall {
+    <# Removes one MSI package silently. Returns Status and Detail. #>
+    param([string]$ProductCode, [string]$Name, [string]$Properties = '')
+    $status = 'Failed'
+    $detail = ''
+    $safeName = ($Name -replace '[^A-Za-z0-9]+', '_').Trim('_')
+    $msiLog = Join-Path $Script:LogDir ("msiexec_{0}_{1}.log" -f $safeName, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    $msiArgs = "/x $ProductCode /qn /norestart$(if ($Properties) { " $Properties" }) /l*v `"$msiLog`""
+
+    if ($DryRun) {
+        Write-Log "[DRY RUN] Would run: msiexec.exe $msiArgs" -Level WARN
+        $status = 'DryRun'
+    } else {
+        Write-Log "Running: msiexec.exe $msiArgs" -Quiet
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
+        switch ($proc.ExitCode) {
+            0       { $status = 'Removed' }
+            1605    { $status = 'Removed'; $detail = 'was already uninstalled' }
+            1641    { $status = 'Removed'; $detail = 'reboot started by installer'; $Script:RebootNeeded = $true }
+            3010    { $status = 'Removed'; $detail = 'reboot required'; $Script:RebootNeeded = $true }
+            default { $detail = "msiexec exit code $($proc.ExitCode), see $msiLog" }
+        }
+    }
+    [pscustomobject]@{ Status = $status; Detail = $detail }
 }
 
 function Test-StillInstalled {
@@ -429,24 +500,25 @@ function Uninstall-Plugin {
 
     try {
         if ($productCode) {
-            $safeName = ($entry.DisplayName -replace '[^A-Za-z0-9]+', '_').Trim('_')
-            $msiLog = Join-Path $Script:LogDir ("msiexec_{0}_{1}.log" -f $safeName, (Get-Date -Format 'yyyyMMdd_HHmmss'))
-            $msiArgs = "/x $productCode /qn /norestart /l*v `"$msiLog`""
+            $packages = @([pscustomobject]@{ Name = $entry.DisplayName; ProductCode = $productCode })
+            $properties = ''
+        } else {
+            $packages = @(Get-VeeamPluginPackages -Entry $entry)
+            # Same setting Veeam's uninstaller uses: don't let Windows close other
+            # Veeam programs that have the plug-in's files open.
+            $properties = 'MSIRESTARTMANAGERCONTROL=Disable'
+        }
 
-            if ($DryRun) {
-                Write-Log "[DRY RUN] Would run: msiexec.exe $msiArgs" -Level WARN
-                $status = 'DryRun'
-            } else {
-                Write-Log "Removing $label ..."
-                $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
-                switch ($proc.ExitCode) {
-                    0       { $status = 'Removed' }
-                    1605    { $status = 'Removed'; $detail = 'was already uninstalled' }
-                    1641    { $status = 'Removed'; $detail = 'reboot started by installer'; $Script:RebootNeeded = $true }
-                    3010    { $status = 'Removed'; $detail = 'reboot required'; $Script:RebootNeeded = $true }
-                    default { $detail = "msiexec exit code $($proc.ExitCode), see $msiLog" }
-                }
+        if ($packages.Count -gt 0) {
+            if (-not $DryRun) { Write-Log "Removing $label ..." }
+            $details = @()
+            foreach ($package in $packages) {
+                $result = Invoke-MsiUninstall -ProductCode $package.ProductCode -Name $package.Name -Properties $properties
+                $status = $result.Status
+                if ($result.Detail) { $details += $result.Detail }
+                if ($status -eq 'Failed') { break }
             }
+            $detail = ($details | Select-Object -Unique) -join '; '
         } else {
             # Not an MSI: use the vendor's uninstaller, made silent where possible.
             $plan = Get-SilentUninstallCommand -Entry $entry
@@ -566,6 +638,11 @@ function Invoke-GroupRemoval {
     Write-Host 'Installed plug-ins in this group:'
     $items | ForEach-Object { Write-Host "   - $(Format-PluginLine $_)" }
     Write-Host ''
+    if ($GroupName -eq $Script:KeepGroupName) {
+        Write-Host 'WARNING: these belong to Veeam Backup & Replication itself. Removing them can break' -ForegroundColor Red
+        Write-Host 'updates or other plug-ins. Answer N, then B, to leave them alone.' -ForegroundColor Red
+        Write-Host ''
+    }
 
     if (Read-YesNo "Remove ALL $($items.Count) plug-in(s) in '$GroupName'?") {
         foreach ($item in $items.ToArray()) {
